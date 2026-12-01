@@ -6,7 +6,7 @@ use dialoguer::{console, theme::ColorfulTheme, MultiSelect};
 
 use crate::lockfile;
 use crate::repo::RepoIdentity;
-use crate::slots::{collect_slots, SlotCandidate};
+use crate::slots::{collect_slots, slot_lock_path, SlotCandidate};
 use crate::utils::{
     cache_root, cyan, format_size, format_time_ago, green, is_ci_environment, yellow,
 };
@@ -251,9 +251,29 @@ fn try_prune_slot(slot: &SlotCandidate, dry_run: bool) -> Option<u64> {
         return None;
     }
 
-    let lock_path = slot.path.join(".carpe-lock");
+    // Authoritative lock lives outside the slot directory, so the lock file is
+    // never unlinked while deletion is in progress. Acquisition uses the same
+    // path, which closes the unlink/re-create race with concurrent builds.
+    let lock_path = slot_lock_path(&slot.path);
+    if let Some(parent) = lock_path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            eprintln!(
+                "Failed to prepare lock directory for {}",
+                slot.path.display()
+            );
+            return None;
+        }
+    }
     match lockfile::try_lock(&lock_path) {
         Ok(Some(_lock)) => {
+            // Honor a legacy in-slot lock from an older carpe build.
+            if !matches!(
+                lockfile::try_lock(&slot.path.join(".carpe-lock")),
+                Ok(Some(_))
+            ) {
+                println!("Skipping {} (busy)", cyan(&slot.name));
+                return None;
+            }
             let size = slot.size_bytes;
             if dry_run {
                 println!(
@@ -383,5 +403,69 @@ mod tests {
         assert!(path1.exists(), "Newest slot 1 should be retained");
 
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    fn prune_candidate(path: &std::path::Path, size: u64) -> SlotCandidate {
+        SlotCandidate {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path: path.to_path_buf(),
+            size_bytes: size,
+            mtime: None,
+            is_busy: false,
+            is_preferred: false,
+        }
+    }
+
+    #[test]
+    fn test_prune_respects_stable_slot_lock() {
+        let root = env::temp_dir().join(format!("carpe_prune_lock_{}", test_rand_nonce()));
+        let slot_path = root.join("testrepo-abc12345-0");
+        fs::create_dir_all(&slot_path).unwrap();
+        fs::write(slot_path.join("artifact"), vec![1u8; 10]).unwrap();
+        let candidate = prune_candidate(&slot_path, 10);
+
+        // A build (or another prune) holds the stable lock for the whole
+        // operation; deletion must wait until it is released.
+        fs::create_dir_all(slot_lock_path(&slot_path).parent().unwrap()).unwrap();
+        let stable = lockfile::try_lock(&slot_lock_path(&slot_path))
+            .expect("lock should not error")
+            .expect("fresh lock should be free");
+        assert!(
+            try_prune_slot(&candidate, false).is_none(),
+            "prune must skip a slot whose stable lock is held"
+        );
+        assert!(slot_path.exists(), "locked slot must not be deleted");
+
+        drop(stable);
+        assert!(
+            try_prune_slot(&candidate, false).is_some(),
+            "prune should succeed once the lock is released"
+        );
+        assert!(!slot_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_prune_respects_legacy_in_slot_lock() {
+        let root = env::temp_dir().join(format!("carpe_prune_legacy_{}", test_rand_nonce()));
+        let slot_path = root.join("testrepo-abc12345-0");
+        fs::create_dir_all(&slot_path).unwrap();
+        fs::write(slot_path.join("artifact"), vec![1u8; 10]).unwrap();
+        let candidate = prune_candidate(&slot_path, 10);
+
+        // An older carpe build holds only the in-slot lock; pruning must honor
+        // it for backwards compatibility, even though the stable lock is free.
+        let legacy = lockfile::try_lock(&slot_path.join(".carpe-lock"))
+            .expect("lock should not error")
+            .expect("fresh legacy lock should be free");
+        assert!(
+            try_prune_slot(&candidate, false).is_none(),
+            "prune must skip a slot with an active legacy lock"
+        );
+        assert!(slot_path.exists());
+
+        drop(legacy);
+        let _ = fs::remove_dir_all(&root);
     }
 }
