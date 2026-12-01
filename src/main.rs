@@ -53,7 +53,10 @@ fn main() {
             run_info();
         }
         Some("toggle-override") | Some("override") => {
-            run_toggle_override();
+            if let Err(e) = run_toggle_override() {
+                eprintln!("carpe: failed to toggle cargo override: {e}");
+                std::process::exit(1);
+            }
         }
         Some("prune") => {
             run_prune(&args[1..]);
