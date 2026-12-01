@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -346,49 +347,123 @@ pub fn is_override_enabled() -> bool {
     is_carpe_shim(&cargo_shim_path())
 }
 
-pub fn run_toggle_override() {
+pub fn run_toggle_override() -> io::Result<()> {
     let shim_path = cargo_shim_path();
     let backup_path = cargo_backup_path();
 
     if is_override_enabled() {
-        if backup_path.exists() {
-            let _ = fs::rename(&backup_path, &shim_path);
-        } else {
-            let _ = fs::remove_file(&shim_path);
-        }
+        disable_override(&shim_path, &backup_path)?;
         println!("disabling cargo=carpe");
     } else {
-        if shim_path.exists() && !backup_path.exists() {
-            let _ = fs::rename(&shim_path, &backup_path);
-        }
-
-        let cur_exe = env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "carpe".to_string());
-
-        if let Some(parent) = shim_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let script = format!("#!/bin/sh\n# carpe-shim\nexec \"{cur_exe}\" \"$@\"\n");
-            if fs::write(&shim_path, script).is_ok() {
-                let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
-            }
-        }
-
-        #[cfg(not(unix))]
-        {
-            let script = format!("@echo off\r\nrem carpe-shim\r\n\"{cur_exe}\" %*\r\n");
-            let cmd_path = shim_path.with_extension("cmd");
-            let _ = fs::write(&cmd_path, &script);
-            let _ = fs::write(&shim_path, &script);
-        }
-
+        let cur_exe = env::current_exe()?.to_string_lossy().into_owned();
+        enable_override(&shim_path, &backup_path, &cur_exe)?;
         println!("enabling cargo=carpe");
     }
+    Ok(())
+}
+
+fn enable_override(shim_path: &Path, backup_path: &Path, cur_exe: &str) -> io::Result<()> {
+    let mut backed_up = false;
+    if shim_path.exists() && !backup_path.exists() {
+        // Preserve the original cargo before replacing it with the shim.
+        fs::rename(shim_path, backup_path)?;
+        backed_up = true;
+    } else if shim_path.exists() && backup_path.exists() && !is_carpe_shim(shim_path) {
+        // Never overwrite a real cargo when the backup slot is already taken.
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} exists and {} is already present; refusing to overwrite",
+                shim_path.display(),
+                backup_path.display()
+            ),
+        ));
+    }
+
+    let parent = shim_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", shim_path.display()),
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+
+    match write_shim(shim_path, cur_exe) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Leave the user with a working cargo rather than a half-written
+            // shim: restore the backup if this call created it.
+            if backed_up {
+                let _ = fs::rename(backup_path, shim_path);
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_shim(shim_path: &Path, cur_exe: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = format!("#!/bin/sh\n# carpe-shim\nexec \"{cur_exe}\" \"$@\"\n");
+    let file_name = shim_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let tmp_path =
+        shim_path.with_file_name(format!(".{file_name}.carpe-tmp-{}", std::process::id()));
+
+    let result = (|| {
+        fs::write(&tmp_path, script)?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
+        // Atomic replacement: the shim is either the old file or complete.
+        fs::rename(&tmp_path, shim_path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn write_shim(shim_path: &Path, cur_exe: &str) -> io::Result<()> {
+    let script = format!("@echo off\r\nrem carpe-shim\r\n\"{cur_exe}\" %*\r\n");
+    let cmd_path = shim_path.with_extension("cmd");
+    fs::write(&cmd_path, &script)?;
+    fs::write(shim_path, &script)
+}
+
+fn disable_override(shim_path: &Path, backup_path: &Path) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = fs::remove_file(shim_path.with_extension("cmd"));
+
+    if backup_path.exists() {
+        #[cfg(unix)]
+        {
+            // rename(2) replaces the existing shim atomically.
+            fs::rename(backup_path, shim_path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows rename does not replace an existing destination.
+            match fs::remove_file(shim_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            fs::rename(backup_path, shim_path)?;
+        }
+    } else {
+        match fs::remove_file(shim_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub fn extract_toolchain(args: &[String]) -> (Option<String>, &[String]) {
@@ -777,6 +852,88 @@ mod tests {
                 "a symlink to rustup qualifies"
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn cargo_names() -> (&'static str, &'static str) {
+        if cfg!(windows) {
+            ("cargo.exe", "cargo.real.exe")
+        } else {
+            ("cargo", "cargo.real")
+        }
+    }
+
+    #[test]
+    fn test_toggle_override_round_trip() {
+        let root = env::temp_dir().join(format!("carpe_toggle_roundtrip_{}", test_rand_nonce()));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let (shim_name, backup_name) = cargo_names();
+        let shim = bin.join(shim_name);
+        let backup = bin.join(backup_name);
+        fs::write(&shim, "REAL-CARGO").unwrap();
+
+        enable_override(&shim, &backup, "/fake/carpe").expect("enable should succeed");
+        assert!(is_carpe_shim(&shim), "shim should carry the carpe marker");
+        assert_eq!(
+            fs::read_to_string(&backup).unwrap(),
+            "REAL-CARGO",
+            "original cargo must be preserved in the backup"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&shim).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "shim should be executable");
+        }
+
+        disable_override(&shim, &backup).expect("disable should succeed");
+        assert_eq!(
+            fs::read_to_string(&shim).unwrap(),
+            "REAL-CARGO",
+            "disabling must restore the original cargo"
+        );
+        assert!(!backup.exists(), "backup should be consumed on restore");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_toggle_override_refuses_to_overwrite_unknown_shim() {
+        let root = env::temp_dir().join(format!("carpe_toggle_conflict_{}", test_rand_nonce()));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let (shim_name, backup_name) = cargo_names();
+        let shim = bin.join(shim_name);
+        let backup = bin.join(backup_name);
+        fs::write(&shim, "REAL-CARGO").unwrap();
+        fs::write(&backup, "OLDER-BACKUP").unwrap();
+
+        let err = enable_override(&shim, &backup, "/fake/carpe")
+            .expect_err("must refuse to overwrite an unknown cargo");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&shim).unwrap(), "REAL-CARGO");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "OLDER-BACKUP");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_toggle_override_disable_removes_shim_without_backup() {
+        let root = env::temp_dir().join(format!("carpe_toggle_remove_{}", test_rand_nonce()));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let (shim_name, backup_name) = cargo_names();
+        let shim = bin.join(shim_name);
+        let backup = bin.join(backup_name);
+        fs::write(&shim, "#!/bin/sh\n# carpe-shim\nexec carpe \"$@\"\n").unwrap();
+
+        disable_override(&shim, &backup).expect("disable should succeed");
+        assert!(
+            !shim.exists(),
+            "shim should be removed when no backup exists"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
