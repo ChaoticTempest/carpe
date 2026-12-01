@@ -22,6 +22,46 @@ pub struct SlotCandidate {
     pub is_preferred: bool,
 }
 
+/// Internal directory under the cache root holding stable per-slot lock files.
+/// Locks live outside the slot directories so pruning can hold a slot's lock
+/// while deleting the directory, without an unlink/re-create race on the lock
+/// file itself.
+const LOCK_DIR: &str = ".locks";
+
+/// Stable lock file for a slot directory: `<root>/.locks/<slot-name>.lock`.
+pub fn slot_lock_path(slot_path: &Path) -> PathBuf {
+    let name = slot_path.file_name().unwrap_or_default().to_string_lossy();
+    let root = slot_path.parent().unwrap_or_else(|| Path::new(""));
+    root.join(LOCK_DIR).join(format!("{name}.lock"))
+}
+
+fn ensure_slot_lock_dir(slot_path: &Path) -> io::Result<()> {
+    match slot_lock_path(slot_path).parent() {
+        Some(dir) => fs::create_dir_all(dir),
+        None => Ok(()),
+    }
+}
+
+/// Probe whether a slot is in use. The stable lock is authoritative for new
+/// carpe versions; the legacy in-slot `.carpe-lock` is still consulted so
+/// builds started by an older carpe are not mistaken for free slots.
+fn slot_is_busy(slot_path: &Path) -> bool {
+    if ensure_slot_lock_dir(slot_path).is_err() {
+        return true;
+    }
+    match lockfile::try_lock(&slot_lock_path(slot_path)) {
+        Ok(Some(stable)) => {
+            let legacy_free = matches!(
+                lockfile::try_lock(&slot_path.join(".carpe-lock")),
+                Ok(Some(_))
+            );
+            drop(stable);
+            !legacy_free
+        }
+        Ok(None) | Err(_) => true,
+    }
+}
+
 /// Result of one walk over the cache root: candidate slots plus the total size
 /// of every top-level directory (including non-slot directories such as `state/`).
 #[derive(Debug, Clone)]
@@ -36,6 +76,7 @@ pub struct SlotScan {
 /// unused, untried gap below [`MAX_NEW_SLOT_ATTEMPTS`].
 fn allocate_new_slot(dir_name: &str, root: &Path) -> io::Result<(usize, PathBuf, lockfile::Lock)> {
     fs::create_dir_all(root)?;
+    fs::create_dir_all(root.join(LOCK_DIR))?;
     let mut min_next = 0usize;
     let mut tried = [false; MAX_NEW_SLOT_ATTEMPTS];
     for _ in 0..MAX_NEW_SLOT_ATTEMPTS {
@@ -66,7 +107,7 @@ fn allocate_new_slot(dir_name: &str, root: &Path) -> io::Result<(usize, PathBuf,
             Err(e) => return Err(e),
         };
 
-        let lock_path = slot_path.join(".carpe-lock");
+        let lock_path = slot_lock_path(&slot_path);
         match lockfile::try_lock(&lock_path) {
             Ok(Some(lock)) => return Ok((next, slot_path, lock)),
             Ok(None) => {} // Winner owns this dir now; leave it alone.
@@ -94,6 +135,7 @@ pub fn select_slot(
     let preferred = identity.read_preferred_slot();
     let build_state = CargoBuildState::parse(args);
 
+    fs::create_dir_all(root.join(LOCK_DIR))?;
     let candidates = existing_slot_indices(root, &dir_name);
 
     // Rank candidate slots holistically: affinity score + preferred slot weight (75 points)
@@ -119,9 +161,16 @@ pub fn select_slot(
     let mut chosen: Option<(usize, PathBuf, lockfile::Lock)> = None;
     for &(idx, _, _) in &ranked {
         let slot_path = root.join(format!("{dir_name}-{idx}"));
-        let lock_path = slot_path.join(".carpe-lock");
+        let lock_path = slot_lock_path(&slot_path);
         match lockfile::try_lock(&lock_path) {
             Ok(Some(lock)) => {
+                // Honor a legacy in-slot lock from an older carpe build.
+                if !matches!(
+                    lockfile::try_lock(&slot_path.join(".carpe-lock")),
+                    Ok(Some(_))
+                ) {
+                    continue;
+                }
                 chosen = Some((idx, slot_path, lock));
                 break;
             }
@@ -184,6 +233,9 @@ pub fn collect_slots(
         }
 
         let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name == LOCK_DIR {
+            continue;
+        }
 
         if let Some(pool) = filter_pool {
             let prefix = format!("{pool}-");
@@ -196,9 +248,7 @@ pub fn collect_slots(
             }
         }
 
-        let lock_path = path.join(".carpe-lock");
-        let is_busy = !matches!(lockfile::try_lock(&lock_path), Ok(Some(_)));
-
+        let is_busy = slot_is_busy(&path);
         let size = dir_size(&path);
         let mtime = slot_mtime(&path);
 
@@ -247,10 +297,7 @@ fn make_candidate(
     preferred: Option<usize>,
 ) -> SlotCandidate {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-
-    let lock_path = path.join(".carpe-lock");
-    let is_busy = !matches!(lockfile::try_lock(&lock_path), Ok(Some(_)));
-
+    let is_busy = slot_is_busy(path);
     let mtime = slot_mtime(path);
 
     let is_preferred = match (filter_pool, preferred) {
@@ -291,10 +338,15 @@ pub fn scan_slots_with_total(
             continue;
         }
 
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // Internal lock metadata is not part of the user-visible cache size.
+        if name == LOCK_DIR {
+            continue;
+        }
+
         let size = dir_size(&path);
         total_bytes += size;
 
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
         if !matches_pool_filter(&name, filter_pool) {
             continue;
         }
@@ -481,7 +533,8 @@ mod tests {
         for i in 0..busy_count {
             let slot_path = cache_root.join(format!("{pool_name}-{i}"));
             fs::create_dir_all(&slot_path).unwrap();
-            let lock = lockfile::try_lock(&slot_path.join(".carpe-lock"))
+            ensure_slot_lock_dir(&slot_path).unwrap();
+            let lock = lockfile::try_lock(&slot_lock_path(&slot_path))
                 .expect("pre-lock should not hit an I/O error")
                 .expect("pre-existing slot should be lockable");
             busy_locks.push(lock);
@@ -529,7 +582,7 @@ mod tests {
         );
         for (idx, slot_path, _lock) in &results {
             assert_eq!(slot_path, &cache_root.join(format!("{pool_name}-{idx}")));
-            let held = lockfile::try_lock(&slot_path.join(".carpe-lock"))
+            let held = lockfile::try_lock(&slot_lock_path(slot_path))
                 .expect("lock check should not hit an I/O error");
             assert!(
                 held.is_none(),
@@ -562,7 +615,8 @@ mod tests {
         let busy_idx = MAX_NEW_SLOT_ATTEMPTS - 1;
         let busy_path = cache_root.join(format!("{pool_name}-{busy_idx}"));
         fs::create_dir_all(&busy_path).unwrap();
-        let busy_lock = lockfile::try_lock(&busy_path.join(".carpe-lock"))
+        ensure_slot_lock_dir(&busy_path).unwrap();
+        let busy_lock = lockfile::try_lock(&slot_lock_path(&busy_path))
             .expect("pre-lock should not hit an I/O error")
             .expect("pre-existing slot should be lockable");
 
@@ -575,7 +629,7 @@ mod tests {
         assert_eq!(idx, 0, "the lowest gap should be chosen first");
         assert_eq!(slot_path, cache_root.join(format!("{pool_name}-{idx}")));
 
-        let contender = lockfile::try_lock(&slot_path.join(".carpe-lock"))
+        let contender = lockfile::try_lock(&slot_lock_path(&slot_path))
             .expect("lock check should not hit an I/O error");
         assert!(contender.is_none(), "returned slot must hold a valid lock");
 
@@ -605,8 +659,9 @@ mod tests {
         for i in 0..MAX_NEW_SLOT_ATTEMPTS {
             let slot_path = cache_root.join(format!("{pool_name}-{i}"));
             fs::create_dir_all(&slot_path).unwrap();
+            ensure_slot_lock_dir(&slot_path).unwrap();
             held_locks.push(
-                lockfile::try_lock(&slot_path.join(".carpe-lock"))
+                lockfile::try_lock(&slot_lock_path(&slot_path))
                     .expect("pre-lock should not hit an I/O error")
                     .expect("pre-existing slot should be lockable"),
             );
@@ -666,5 +721,95 @@ mod tests {
         assert_eq!(all.total_bytes, 100 + 200 + 400);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_slot_lock_path_is_outside_slot_directory() {
+        let root = PathBuf::from("/tmp/cache");
+        let slot = root.join("repo-a1b2c3d4-0");
+        let lock = slot_lock_path(&slot);
+        assert_eq!(lock, root.join(".locks").join("repo-a1b2c3d4-0.lock"));
+        assert!(
+            !lock.starts_with(&slot),
+            "the slot lock must survive deletion of the slot directory"
+        );
+    }
+
+    #[test]
+    fn test_select_slot_never_uses_slot_whose_stable_lock_is_held() {
+        let sys_temp = env::temp_dir();
+        let root_dir = sys_temp.join(format!(
+            "carpe_prune_race_{}_{}",
+            std::process::id(),
+            test_rand_nonce()
+        ));
+        let cache = root_dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let identity = RepoIdentity {
+            name_source: root_dir.join("repo"),
+            repo_identity: root_dir.clone(),
+            marker_dir: root_dir.join("markers"),
+        };
+        let pool = identity.pool_name();
+        let slot0 = cache.join(format!("{pool}-0"));
+        fs::create_dir_all(&slot0).unwrap();
+        ensure_slot_lock_dir(&slot0).unwrap();
+
+        // Simulate pruning: hold the stable lock, then remove the directory.
+        // A build must not be able to acquire this index until pruning releases.
+        let prune_lock = lockfile::try_lock(&slot_lock_path(&slot0))
+            .expect("prune-style lock should not error")
+            .expect("fresh stable lock should be free");
+        fs::remove_dir_all(&slot0).unwrap();
+
+        let (idx, path, lock) = select_slot(&identity, &cache, &GitState::default(), &[])
+            .expect("a different slot must be allocatable");
+        assert_ne!(idx, 0, "must not select the index held by pruning");
+        assert_ne!(path, slot0);
+
+        // The returned slot is locked; the prune-held lock is still independent.
+        assert!(lockfile::try_lock(&slot_lock_path(&path))
+            .expect("lock check should not error")
+            .is_none());
+        assert!(lockfile::try_lock(&slot_lock_path(&slot0))
+            .expect("lock check should not error")
+            .is_none());
+
+        drop(lock);
+        drop(prune_lock);
+        let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn test_select_slot_honors_legacy_in_slot_lock() {
+        let sys_temp = env::temp_dir();
+        let root_dir = sys_temp.join(format!(
+            "carpe_legacy_lock_{}_{}",
+            std::process::id(),
+            test_rand_nonce()
+        ));
+        let cache = root_dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let identity = RepoIdentity {
+            name_source: root_dir.join("repo"),
+            repo_identity: root_dir.clone(),
+            marker_dir: root_dir.join("markers"),
+        };
+        let pool = identity.pool_name();
+        let slot0 = cache.join(format!("{pool}-0"));
+        fs::create_dir_all(&slot0).unwrap();
+
+        // An older carpe build only knows the in-slot lock.
+        let legacy_lock = lockfile::try_lock(&slot0.join(".carpe-lock"))
+            .expect("legacy lock should not error")
+            .expect("fresh legacy lock should be free");
+
+        let (idx, _, lock) = select_slot(&identity, &cache, &GitState::default(), &[])
+            .expect("a different slot must be allocatable");
+        assert_ne!(idx, 0, "must respect a legacy build holding slot 0");
+
+        drop(lock);
+        drop(legacy_lock);
+        let _ = fs::remove_dir_all(&root_dir);
     }
 }

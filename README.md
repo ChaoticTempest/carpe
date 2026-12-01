@@ -45,6 +45,7 @@ exec'ing `cargo`.
    - **Fallback**: If all candidate slots are locked, a new slot (`<pool>-N+1`) is created.
 4. **Advisory Locking.** The chosen slot's lock is held by the `carpe` process for the entire
    `cargo` invocation using [`fd-lock`](https://crates.io/crates/fd-lock) (`flock` on Unix, `LockFileEx` on Windows), then released automatically on exit.
+   Lock files live under `<cache>/carpe/.locks/`, outside the slot directories, so pruning holds the same lock while deleting a slot instead of racing a concurrent build. Legacy in-slot `.carpe-lock` files from older versions are still honored when present.
 
 ### Environment & Flag Warnings
 
