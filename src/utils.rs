@@ -456,14 +456,18 @@ pub fn dir_size(path: &Path) -> u64 {
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();
-            // One metadata call per entry (fs::metadata follows symlinks, as
-            // Path::is_dir and Path::metadata did before).
-            if let Ok(meta) = fs::metadata(&p) {
-                if meta.is_dir() {
-                    size += dir_size(&p);
-                } else {
-                    size += meta.len();
-                }
+            // Use symlink metadata: never follow symlinks. Otherwise a link
+            // inside a target dir can pull unrelated files into size totals or
+            // recurse forever through a cycle.
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                size += dir_size(&p);
+            } else {
+                // Regular files contribute their length; symlinks contribute
+                // the length of their target path, not the target's contents.
+                size += meta.len();
             }
         }
     }
@@ -777,6 +781,40 @@ mod tests {
                 "a symlink to rustup qualifies"
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dir_size_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = env::temp_dir().join(format!("carpe_dir_size_{}", test_rand_nonce()));
+        let slot = root.join("slot");
+        let outside = root.join("outside");
+        fs::create_dir_all(&slot).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(slot.join("real"), vec![1u8; 100]).unwrap();
+        fs::create_dir_all(slot.join("nested")).unwrap();
+        fs::write(slot.join("nested").join("blob"), vec![2u8; 50]).unwrap();
+        fs::write(outside.join("big"), vec![3u8; 10_000]).unwrap();
+
+        // A directory symlink must not pull external contents into the total.
+        symlink(&outside, slot.join("link-dir")).unwrap();
+        // A self-referential cycle must terminate instead of recursing forever.
+        symlink(&slot, slot.join("cycle")).unwrap();
+
+        let size = dir_size(&slot);
+        assert!(
+            size >= 150,
+            "regular files and nested dirs must still be counted, got {size}"
+        );
+        assert!(
+            size < 10_000,
+            "symlinked external contents must not be counted, got {size}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
