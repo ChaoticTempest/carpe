@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import platform
 import re
@@ -97,14 +98,21 @@ def timed(
 
 def summarize(name: str, samples: list[float], compiled: list[int], iterations: int) -> dict:
     ordered = sorted(samples)
+    # Nearest-rank percentile. A p95 is only meaningful with enough samples;
+    # below 20 we report None rather than a disguised max.
+    p95 = None
+    if len(ordered) >= 20:
+        rank = max(1, math.ceil(0.95 * len(ordered)))
+        p95 = round(ordered[min(len(ordered) - 1, rank - 1)] * 1000.0, 1)
     return {
         "scenario": name.split(":", 1)[0],
         "case": name.split(":", 1)[1] if ":" in name else name,
         "iterations": iterations,
         "median_ms": round(statistics.median(ordered) * 1000.0, 1),
-        "p95_ms": round(ordered[min(len(ordered) - 1, int(0.95 * (len(ordered) - 1)))] * 1000.0, 1),
+        "p95_ms": p95,
         "min_ms": round(ordered[0] * 1000.0, 1),
         "max_ms": round(ordered[-1] * 1000.0, 1),
+        "samples_ms": [round(sample * 1000.0, 1) for sample in samples],
         "median_compiled_crates": int(statistics.median(compiled)) if compiled else 0,
     }
 
@@ -144,12 +152,41 @@ def base_env(home: Path) -> dict[str, str]:
     real_home = Path(os.environ.get("HOME", str(Path.home())))
     env = os.environ.copy()
     env["HOME"] = str(home)
-    # Keep the real toolchain locations reachable even though HOME is isolated.
+
+    # dirs::cache_dir() uses XDG_CACHE_HOME on Linux, HOME/Library/Caches on
+    # macOS, and LOCALAPPDATA on Windows. Force all of them under the fixture
+    # so carpe's cache root can never resolve to the user's real cache.
+    xdg_cache = home / "xdg-cache"
+    xdg_config = home / "xdg-config"
+    xdg_data = home / "xdg-data"
+    local_appdata = home / "local-appdata"
+    for directory in (xdg_cache, xdg_config, xdg_data, local_appdata):
+        directory.mkdir(parents=True, exist_ok=True)
+    env["XDG_CACHE_HOME"] = str(xdg_cache)
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
+    env["XDG_DATA_HOME"] = str(xdg_data)
+    env["LOCALAPPDATA"] = str(local_appdata)
+    env["APPDATA"] = str(local_appdata)
+    env["USERPROFILE"] = str(home)
+
+    # Keep the real toolchain/cargo locations reachable (registry/toolchain).
+    # CARGO_HOME may receive Cargo lock/cache writes; fixtures have no
+    # dependencies, but this is a documented side effect. RUSTUP_HOME must be
+    # real or rustup cannot find installed toolchains.
     env.setdefault("RUSTUP_HOME", str(real_home / ".rustup"))
     env.setdefault("CARGO_HOME", str(real_home / ".cargo"))
-    # Never inherit a caller's target dir; carpe must choose the slot itself.
-    env.pop("CARGO_TARGET_DIR", None)
-    env.pop("CARGO_BUILD_TARGET_DIR", None)
+
+    # Never inherit state that changes which target dir, toolchain, fingerprint
+    # mode, or cache budget carpe uses.
+    for key in (
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_FINGERPRINT",
+        "CARPE_CARGO_PATH",
+        "CARPE_MAX_STORAGE_GB",
+        "CARPE_CI",
+    ):
+        env.pop(key, None)
     env["CARGO_TERM_COLOR"] = "never"
     env["CARGO_TERM_PROGRESS_WHEN"] = "never"
     return env
@@ -162,7 +199,19 @@ def parse_field(text: str, field: str) -> str:
     return match.group(1).strip()
 
 
-def clear(path: Path) -> None:
+def assert_within(path: Path, root: Path) -> None:
+    resolved = path.resolve()
+    root_resolved = root.resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise BenchError(
+            f"refusing destructive operation outside the fixture: "
+            f"{resolved} is not under {root_resolved}"
+        )
+
+
+def clear_under(path: Path, root: Path) -> None:
+    """Recursively delete a path only after proving it is inside the fixture."""
+    assert_within(path, root)
     shutil.rmtree(path, ignore_errors=True)
 
 
@@ -230,9 +279,15 @@ def make_scan_fixture(root: Path) -> Path:
 
 
 def populate_cache(
-    cache_root: Path, pool: str, *, slots: int, files_per_slot: int, extra_pools: int
+    cache_root: Path,
+    pool: str,
+    *,
+    slots: int,
+    files_per_slot: int,
+    extra_pools: int,
+    allowed_root: Path,
 ) -> None:
-    clear(cache_root)
+    clear_under(cache_root, allowed_root)
     payload = b"x" * 1024
 
     def make_slot(path: Path) -> None:
@@ -304,11 +359,12 @@ def measure_contended_b(
     pool: str,
     env: dict[str, str],
     iterations: int,
+    allowed_root: Path,
 ) -> dict:
     samples: list[float] = []
     compiled: list[int] = []
     for _ in range(iterations):
-        clear(cache_root)
+        clear_under(cache_root, allowed_root)
         run(carpe_check, repo, env)  # worktree A populates slot 0
         # While slot 0 is held, worktree B must allocate a fresh slot.
         with hold_slot_lock(cache_root, pool, 0):
@@ -326,24 +382,25 @@ def scenario_builds(
     combined = info.stdout + info.stderr
     cache_root = Path(parse_field(combined, "Cache Root"))
     pool = parse_field(combined, "Pool Name")
-    clear(cache_root)
-    clear(repo / "target")
-    clear(worktree / "target")
+    assert_within(cache_root, root)
+    clear_under(cache_root, root)
+    clear_under(repo / "target", root)
+    clear_under(worktree / "target", root)
 
     carpe_check = [str(carpe), "check"]
     direct_check = ["cargo", "check"]
     results: list[dict] = []
 
     def reset_carpe_cache() -> None:
-        clear(cache_root)
+        clear_under(cache_root, root)
 
     def reset_carpe_with_a_warm() -> None:
-        clear(cache_root)
+        clear_under(cache_root, root)
         run(carpe_check, repo, env)  # slot 0 now belongs to worktree A
 
     def reset_direct(repo_path: Path):
         def reset() -> None:
-            clear(repo_path / "target")
+            clear_under(repo_path / "target", root)
 
         return reset
 
@@ -398,6 +455,7 @@ def scenario_builds(
                 pool,
                 env,
                 args.iterations,
+                root,
             )
         )
     else:
@@ -461,9 +519,10 @@ def scenario_correctness(
     repo, worktree = make_build_fixture(root)
     info = run([str(carpe), "info"], repo, env)
     cache_root = Path(parse_field(info.stdout + info.stderr, "Cache Root"))
-    clear(cache_root)
-    clear(repo / "target")
-    clear(worktree / "target")
+    assert_within(cache_root, root)
+    clear_under(cache_root, root)
+    clear_under(repo / "target", root)
+    clear_under(worktree / "target", root)
 
     write(worktree / "beta" / "src" / "lib.rs", "this is not rust\n")
     run([str(carpe), "check"], repo, env)  # A populates slot 0 from valid source
@@ -478,14 +537,29 @@ def scenario_correctness(
         errors="replace",
     )
     elapsed = time.perf_counter() - start
-    stale = proc.returncode == 0
+    combined = strip_ansi((proc.stdout or "") + "\n" + (proc.stderr or ""))
+    # A nonzero exit is only a pass if it is the expected diagnostic for beta;
+    # a toolchain/network/argument error must not masquerade as success.
+    expected_diagnostic = "could not compile `beta`" in combined
 
-    if stale:
+    if proc.returncode == 0:
+        status = "fail"
         print(
             "\nCORRECTNESS FAIL: worktree B had invalid source, but `carpe check` "
             "exited 0 by reusing A's artifacts.\n"
             "  This masks compile errors when slot sources differ and B's files "
-            "are older than A's build. See scripts/README.md.",
+            "are older than A's build. See scripts/README.md and "
+            "https://github.com/ChaoticTempest/carpe/issues/12.",
+            file=sys.stderr,
+        )
+    elif expected_diagnostic:
+        status = "pass"
+    else:
+        status = "error"
+        print(
+            "\nCORRECTNESS ERROR: worktree B failed, but not with the expected "
+            f"`beta` compile diagnostic (exit {proc.returncode}).\n"
+            + combined[-800:],
             file=sys.stderr,
         )
 
@@ -495,11 +569,13 @@ def scenario_correctness(
             "case": "cross-worktree-stale-reuse",
             "iterations": 1,
             "median_ms": round(elapsed * 1000.0, 1),
-            "p95_ms": round(elapsed * 1000.0, 1),
+            "p95_ms": None,
             "min_ms": round(elapsed * 1000.0, 1),
             "max_ms": round(elapsed * 1000.0, 1),
+            "samples_ms": [round(elapsed * 1000.0, 1)],
             "median_compiled_crates": 0,
-            "status": "fail" if stale else "pass",
+            "status": status,
+            "expected_diagnostic": expected_diagnostic,
         }
     ]
 
@@ -512,6 +588,7 @@ def scenario_scan(
     combined = info.stdout + info.stderr
     pool = parse_field(combined, "Pool Name")
     cache_root = Path(parse_field(combined, "Cache Root"))
+    assert_within(cache_root, root)
     results: list[dict] = []
 
     sizes = [("small", 25, 100), ("large", 4, args.scan_files)]
@@ -522,6 +599,7 @@ def scenario_scan(
             slots=slots,
             files_per_slot=files_per_slot,
             extra_pools=1,
+            allowed_root=root,
         )
         budget_env = env.copy()
         budget_env["CARPE_MAX_STORAGE_GB"] = "0.000001"
@@ -557,7 +635,7 @@ def print_table(results: list[dict]) -> None:
             r["scenario"],
             r["case"],
             f"{r['median_ms']:.1f}",
-            f"{r['p95_ms']:.1f}",
+            f"{r['p95_ms']:.1f}" if r["p95_ms"] is not None else "n/a",
             f"{r['min_ms']:.1f}",
             f"{r['max_ms']:.1f}",
             str(r["median_compiled_crates"]),
@@ -670,18 +748,19 @@ def main() -> int:
                 f"\n{result['case']}: {result['status'].upper()} "
                 f"({result['median_ms']:.1f} ms)"
             )
+    failed = any(result.get("status") in ("fail", "error") for result in results)
     print()
     print(
         "Note: the build fixture is synthetic and dependency-free. It validates "
-        "harness behavior, not real-world affinity wins. Use median/p95 plus "
-        "recompiled-crate counts; do not compare single runs."
+        "harness behavior, not real-world affinity wins. Use median and raw "
+        "samples; p95 is nearest-rank and only reported with >=20 iterations."
     )
 
     if args.json:
         args.json.write_text(json.dumps(payload, indent=2) + "\n")
         print(f"JSON written to {args.json}")
 
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

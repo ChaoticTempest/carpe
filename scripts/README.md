@@ -12,10 +12,15 @@ dependency-free (Python 3 standard library + `git`/`cargo` on `PATH`).
 | `scan` | `status`, `info`, `prune --auto --dry-run` on small and large synthetic caches | wall time at different cache scales |
 | `correctness` (opt-in) | invalid source in worktree B after A populated a slot | pass/fail for stale artifact reuse |
 
-Every case reports median, p95, min, max, and the median number of
-`Checking ...` / `Compiling ...` lines. That last number is the important one
-for affinity questions: a warm run that recompiles crates is a cache-reuse
-failure even if wall time looks acceptable on a tiny fixture.
+Every case reports median, min, max, the raw samples (in JSON), and the median
+number of `Checking ...` / `Compiling ...` lines. That last number is the
+important one for affinity questions: a warm run that recompiles crates is a
+cache-reuse failure even if wall time looks acceptable on a tiny fixture.
+
+`p95_ms` uses the nearest-rank method and is only reported when there are at
+least 20 measured iterations. With fewer samples it prints `n/a` and the JSON
+value is `null`; use the raw `samples_ms` array instead of inventing a tail
+estimate from five runs.
 
 ## Usage
 
@@ -45,12 +50,27 @@ Useful flags:
 
 ## Isolation
 
-carpe runs with `HOME` pointed at a temporary directory, so its cache and
-markers never touch your real `~/.cache/carpe` (or macOS `~/Library/Caches/carpe`).
-`RUSTUP_HOME` / `CARGO_HOME` are preserved so toolchains keep working.
-`CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR` are removed from the child
-environment so carpe must choose the slot itself. `CARGO_TERM_COLOR=never` keeps
-output parseable.
+carpe runs with every platform cache location forced under the fixture:
+
+- `HOME` → `<fixture>/home` (macOS `~/Library/Caches`).
+- `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` → fixture subdirectories
+  (Linux).
+- `LOCALAPPDATA`, `APPDATA`, `USERPROFILE` → fixture subdirectories (Windows).
+
+Before any recursive deletion, the harness resolves the cache root reported by
+`carpe info` and aborts unless it is inside the fixture directory. Destructive
+helpers (`clear_under`) enforce the same check.
+
+`RUSTUP_HOME` and `CARGO_HOME` are preserved so toolchains and registry caches
+keep working. This means Cargo may write lock/cache metadata to your real
+`CARGO_HOME`; fixtures have no external dependencies, so this is minimal, but
+it is a deliberate side effect of keeping realistic toolchain behavior. If you
+need complete isolation, point `CARGO_HOME` at a temporary directory and accept
+the extra `rustup which cargo` resolution path.
+
+`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_FINGERPRINT`, and
+`CARPE_*` overrides are removed from the child environment so carpe must choose
+the slot itself. `CARGO_TERM_COLOR=never` keeps output parseable.
 
 The build fixture is a two-crate dependency-free workspace committed to a git
 repository with one linked worktree. It is deliberately tiny: it makes the
@@ -65,6 +85,11 @@ builds, then runs `carpe check` in B. A correct tool must fail. On current code
 it exits 0: carpe reuses A's slot and Cargo's mtime-based fingerprinting treats
 B's older files as fresh, so A's artifacts are reused for different source.
 
+The probe passes only when B exits nonzero **and** the output contains the
+expected `could not compile \`beta\`` diagnostic. Any other failure is reported
+as an error, not a pass. When the probe fails or errors, the script exits
+nonzero.
+
 This is opt-in (not part of `all`) so timing runs stay green, but it is a real
 correctness hazard, not a benchmark artifact. It applies whenever a slot is
 shared across worktrees whose source differs and whose files predate the cached
@@ -74,11 +99,13 @@ there means artifacts from another commit were reused, not that the build was
 correct.
 
 Do not treat cross-worktree zero-recompile results as wins until stale-reuse is
-fixed.
+fixed. Tracking issue:
+[#12](https://github.com/ChaoticTempest/carpe/issues/12).
 
 ## Interpreting results
 
-- Compare medians and p95, never single runs.
+- Compare medians and raw samples, never single runs. Report p95 only with at
+  least 20 iterations (nearest-rank); otherwise it is `n/a`.
 - For `builds`, a warm/switch case reporting more than 0 recompiled crates means
   carpe reused the wrong slot (or none).
 - Direct-cargo cold cases show the per-worktree rebuild cost that carpe is meant
