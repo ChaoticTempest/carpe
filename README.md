@@ -60,9 +60,27 @@ This is tracked in
 [#12](https://github.com/ChaoticTempest/carpe/issues/12). Cargo's content-based
 freshness (`build.fingerprint = "content"` / `CARGO_BUILD_FINGERPRINT=content`)
 is not effective on stable Rust as of 1.100.1; it currently requires a nightly
-toolchain (`-Z checksum-freshness`). Until this is fixed, build concurrently in
-separate worktrees so each gets its own slot, use a separate `CARGO_TARGET_DIR`
-per worktree, or run `cargo clean` when switching across divergent commits.
+toolchain (`-Z checksum-freshness`).
+
+Until this is fixed, use a distinct target directory for each worktree and
+bypass carpe, for example:
+
+```sh
+# Run from worktree A:
+cargo check --target-dir /tmp/myrepo-target-a
+
+# Run from worktree B:
+cargo check --target-dir /tmp/myrepo-target-b
+```
+
+If invoking through carpe, pass a distinct explicit `--target-dir` argument
+for each worktree (`carpe check --target-dir /path/to/worktree-target`); Cargo's
+CLI option takes precedence over carpe's selected slot. Do not rely on the
+`CARGO_TARGET_DIR` environment variable, which carpe overrides. Concurrent
+builds may temporarily get separate slots while both locks are held, but a
+released slot remains eligible for reuse, so concurrency alone is not a
+lasting isolation guarantee.
+
 The benchmark harness reproduces the hazard:
 `python3 scripts/bench.py --scenario correctness`.
 
