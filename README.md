@@ -46,6 +46,35 @@ exec'ing `cargo`.
 4. **Advisory Locking.** The chosen slot's lock is held by the `carpe` process for the entire
    `cargo` invocation using [`fd-lock`](https://crates.io/crates/fd-lock) (`flock` on Unix, `LockFileEx` on Windows), then released automatically on exit.
 
+## Known limitations
+
+### Cross-worktree slot reuse can serve stale artifacts
+
+Cargo decides whether a build is fresh using file mtimes. Carpe can hand a slot
+built in one worktree to a different worktree whose files predate that build
+(for example, when switching to a worktree checked out earlier). Cargo can then
+treat the other worktree's sources as fresh even when their contents differ.
+This can mask compile errors and produce stale `check`/`test`/`build` results.
+
+This is tracked in
+[#12](https://github.com/ChaoticTempest/carpe/issues/12). Cargo's content-based
+freshness (`build.fingerprint = "content"` / `CARGO_BUILD_FINGERPRINT=content`)
+is not effective on stable Rust as of 1.100.1; it currently requires a nightly
+toolchain (`-Z checksum-freshness`). Until this is fixed, build concurrently in
+separate worktrees so each gets its own slot, use a separate `CARGO_TARGET_DIR`
+per worktree, or run `cargo clean` when switching across divergent commits.
+The benchmark harness reproduces the hazard:
+`python3 scripts/bench.py --scenario correctness`.
+
+### Mixed-version lock protocol during upgrades
+
+Slots now use a stable lock file under `<cache>/carpe/.locks/`, while older
+carpe binaries only know the legacy in-slot `.carpe-lock`. New code still
+honors a legacy lock when it sees one, but an old binary cannot see the new
+stable lock. Do not run old and new carpe versions concurrently against the same
+pool during an upgrade; finish or stop old builds first. This compatibility
+shim can be removed once the supported upgrade window passes.
+
 ### Environment & Flag Warnings
 
 - If `$CARGO_TARGET_DIR` is set in your environment, `carpe` prints a warning and overrides it with the selected slot.
