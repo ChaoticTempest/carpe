@@ -8,7 +8,7 @@ dependency-free (Python 3 standard library + `git`/`cargo` on `PATH`).
 | Scenario | Cases | Primary signals |
 | --- | --- | --- |
 | `startup` | `carpe --version`, `cargo metadata`, `carpe metadata` | wrapper/process overhead |
-| `builds` | cold/warm `cargo check` in two git worktrees, carpe vs direct cargo, plus switch-back runs | wall time, crates recompiled |
+| `builds` | cold/warm `cargo check` in two git worktrees, carpe vs direct cargo, plus alternating switch-back runs | wall time, crates recompiled, selected slot |
 | `scan` | `status`, `info`, `prune --auto --dry-run` on small and large synthetic caches | wall time at different cache scales |
 | `correctness` (opt-in) | invalid source in worktree B after A populated a slot | pass/fail for stale artifact reuse |
 
@@ -77,6 +77,12 @@ repository with one linked worktree. It is deliberately tiny: it makes the
 harness fast and deterministic, but it is **not** representative of a real
 project's dependency graph. Treat the numbers as a regression signal, not as a
 claim about your repository.
+
+The switch-back cases alternate worktree A then B on every measured iteration.
+Setup gives each worktree a distinct preferred slot while holding A's lock,
+then each run asserts that it selected that expected slot. The contention case
+does the same protocol-aware lock detection and asserts that B selected the
+newly allocated slot, rather than assuming a particular lock-file layout.
 
 ## Known correctness probe
 

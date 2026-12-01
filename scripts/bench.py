@@ -96,6 +96,52 @@ def timed(
     return elapsed, compiled
 
 
+def timed_with_slot(
+    cmd: list[str], cwd: Path, env: dict[str, str], pool: str
+) -> tuple[float, int, int]:
+    start = time.perf_counter()
+    proc = run(cmd, cwd, env)
+    elapsed = time.perf_counter() - start
+    output = strip_ansi((proc.stderr or "") + "\n" + (proc.stdout or ""))
+    match = re.search(
+        rf"\busing\s+(?:.*[/\\])?{re.escape(pool)}-(\d+)(?:\s|$)",
+        output,
+        re.MULTILINE,
+    )
+    if not match:
+        raise BenchError(
+            f"could not identify selected {pool} slot from output:\n{output}"
+        )
+    lines = output.splitlines()
+    compiled = sum(
+        1
+        for line in lines
+        if line.strip().startswith(("Compiling ", "Checking "))
+    )
+    return elapsed, compiled, int(match.group(1))
+
+
+def require_slot(actual: int, expected: int, case: str) -> None:
+    if actual != expected:
+        raise BenchError(
+            f"{case} selected slot {actual}, expected slot {expected}; "
+            "the benchmark would not be measuring the intended slot reuse"
+        )
+
+
+def next_slot_index(cache_root: Path, pool: str) -> int:
+    indices = []
+    prefix = f"{pool}-"
+    for entry in cache_root.iterdir():
+        name = entry.name
+        if name.startswith(prefix):
+            try:
+                indices.append(int(name[len(prefix) :]))
+            except ValueError:
+                continue
+    return max(indices, default=-1) + 1
+
+
 def summarize(name: str, samples: list[float], compiled: list[int], iterations: int) -> dict:
     ordered = sorted(samples)
     # Nearest-rank percentile. A p95 is only meaningful with enough samples;
@@ -323,24 +369,39 @@ def scenario_startup(
     ]
 
 
-def slot_lock_path(cache_root: Path, pool: str, index: int) -> Path:
-    return cache_root / ".locks" / f"{pool}-{index}.lock"
+def slot_lock_paths(cache_root: Path, pool: str, index: int) -> list[Path]:
+    """Find lock files used by either the legacy or stable lock protocol."""
+    slot = cache_root / f"{pool}-{index}"
+    candidates = (
+        slot / ".carpe-lock",
+        cache_root / ".locks" / f"{pool}-{index}.lock",
+    )
+    paths = [path for path in candidates if path.is_file()]
+    if not paths:
+        raise BenchError(
+            f"could not detect a lock protocol for {pool}-{index}; "
+            "expected an in-slot .carpe-lock or a stable .locks/<slot>.lock"
+        )
+    return paths
 
 
 @contextlib.contextmanager
-def hold_slot_lock(cache_root: Path, pool: str, index: int):
-    """Hold carpe's stable slot lock, simulating a concurrent build or prune."""
+def hold_slot_lock(cache_root: Path, pool: str, index: int, allowed_root: Path):
+    """Hold whichever legacy/stable lock files the tested carpe created."""
     if fcntl is None:
         raise BenchError("contended-slot case requires Unix flock support")
-    path = slot_lock_path(cache_root, pool, index)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path, "a+")
+    paths = slot_lock_paths(cache_root, pool, index)
+    handles = []
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        for path in paths:
+            assert_within(path, allowed_root)
+            handles.append(open(path, "a+"))
+            fcntl.flock(handles[-1].fileno(), fcntl.LOCK_EX)
         yield
     finally:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
+        for handle in reversed(handles):
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
 
 
 def diverge_worktree(worktree: Path) -> None:
@@ -365,13 +426,66 @@ def measure_contended_b(
     compiled: list[int] = []
     for _ in range(iterations):
         clear_under(cache_root, allowed_root)
-        run(carpe_check, repo, env)  # worktree A populates slot 0
-        # While slot 0 is held, worktree B must allocate a fresh slot.
-        with hold_slot_lock(cache_root, pool, 0):
-            elapsed, crates = timed(carpe_check, worktree, env)
+        _, _, slot_a = timed_with_slot(carpe_check, repo, env, pool)
+        expected_b = next_slot_index(cache_root, pool)
+        # While A's actual selected slot is held, B must allocate another one.
+        with hold_slot_lock(cache_root, pool, slot_a, allowed_root):
+            elapsed, crates, slot_b = timed_with_slot(
+                carpe_check, worktree, env, pool
+            )
+        require_slot(slot_b, expected_b, f"{label} contended B")
         samples.append(elapsed)
         compiled.append(crates)
-    return summarize(label, samples, compiled, iterations)
+    result = summarize(label, samples, compiled, iterations)
+    result["contended_slot"] = slot_a
+    result["selected_slot"] = slot_b
+    return result
+
+
+def measure_switch_back(
+    carpe_check: list[str],
+    repo: Path,
+    worktree: Path,
+    cache_root: Path,
+    pool: str,
+    env: dict[str, str],
+    iterations: int,
+    allowed_root: Path,
+) -> list[dict]:
+    """Warm two worktree slots, then measure strict A→B alternation."""
+    clear_under(cache_root, allowed_root)
+    _, _, slot_a = timed_with_slot(carpe_check, repo, env, pool)
+    expected_b = next_slot_index(cache_root, pool)
+
+    # Force B to establish its own preferred slot while A's slot is busy. The
+    # protocol-aware helper supports both main's in-slot lock and PR #7's
+    # stable lock, including the stable implementation's legacy-lock probe.
+    with hold_slot_lock(cache_root, pool, slot_a, allowed_root):
+        _, _, slot_b = timed_with_slot(carpe_check, worktree, env, pool)
+    require_slot(slot_b, expected_b, "switch-back setup B")
+
+    samples_a: list[float] = []
+    compiled_a: list[int] = []
+    samples_b: list[float] = []
+    compiled_b: list[int] = []
+    for _ in range(iterations):
+        elapsed, crates, selected = timed_with_slot(carpe_check, repo, env, pool)
+        require_slot(selected, slot_a, "switch-back A")
+        samples_a.append(elapsed)
+        compiled_a.append(crates)
+
+        elapsed, crates, selected = timed_with_slot(carpe_check, worktree, env, pool)
+        require_slot(selected, slot_b, "switch-back B")
+        samples_b.append(elapsed)
+        compiled_b.append(crates)
+
+    results = [
+        summarize("builds:carpe-switch-back-a", samples_a, compiled_a, iterations),
+        summarize("builds:carpe-switch-back-b", samples_b, compiled_b, iterations),
+    ]
+    results[0]["selected_slot"] = slot_a
+    results[1]["selected_slot"] = slot_b
+    return results
 
 
 def scenario_builds(
@@ -433,14 +547,16 @@ def scenario_builds(
             "builds:carpe-warm-b", carpe_check, worktree, env, args.iterations
         )
     )
-    results.append(
-        measure_warm(
-            "builds:carpe-switch-back-a", carpe_check, repo, env, args.iterations
-        )
-    )
-    results.append(
-        measure_warm(
-            "builds:carpe-switch-back-b", carpe_check, worktree, env, args.iterations
+    results.extend(
+        measure_switch_back(
+            carpe_check,
+            repo,
+            worktree,
+            cache_root,
+            pool,
+            env,
+            args.iterations,
+            root,
         )
     )
 
@@ -629,7 +745,16 @@ def build_carpe() -> Path:
 
 
 def print_table(results: list[dict]) -> None:
-    headers = ("scenario", "case", "median ms", "p95 ms", "min ms", "max ms", "crates")
+    headers = (
+        "scenario",
+        "case",
+        "median ms",
+        "p95 ms",
+        "min ms",
+        "max ms",
+        "crates",
+        "slot",
+    )
     rows = [
         (
             r["scenario"],
@@ -639,6 +764,11 @@ def print_table(results: list[dict]) -> None:
             f"{r['min_ms']:.1f}",
             f"{r['max_ms']:.1f}",
             str(r["median_compiled_crates"]),
+            (
+                f"{r['selected_slot']} (blocked {r['contended_slot']})"
+                if "contended_slot" in r
+                else str(r.get("selected_slot", "-"))
+            ),
         )
         for r in results
     ]
