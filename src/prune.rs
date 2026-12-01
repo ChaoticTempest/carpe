@@ -384,4 +384,80 @@ mod tests {
 
         let _ = fs::remove_dir_all(&test_dir);
     }
+
+    fn setup_prune_cache(prefix: &str) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+        let root = env::temp_dir().join(format!("{prefix}_{}", test_rand_nonce()));
+        fs::create_dir_all(&root).unwrap();
+
+        let slots: Vec<std::path::PathBuf> = (0..2)
+            .map(|i| root.join(format!("testrepo-abc12345-{i}")))
+            .collect();
+        for slot in &slots {
+            fs::create_dir_all(slot).unwrap();
+            fs::write(slot.join("artifact"), vec![1u8; 100]).unwrap();
+        }
+
+        // Carpe's own non-git marker store and an unrelated directory must never
+        // be treated as prune candidates.
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("marker"), b"7").unwrap();
+
+        let notes = root.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("todo"), b"x").unwrap();
+
+        (root, slots)
+    }
+
+    #[test]
+    fn test_global_prune_only_deletes_valid_slot_directories() {
+        let (root, slots) = setup_prune_cache("carpe_global_prune_test");
+        let state = root.join("state");
+        let notes = root.join("notes");
+
+        let collected = collect_slots(&root, None, None);
+        let names: Vec<&str> = collected.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["testrepo-abc12345-0", "testrepo-abc12345-1"]);
+
+        run_default_prune(&collected, false);
+
+        for slot in &slots {
+            assert!(!slot.exists(), "valid slot should be pruned: {slot:?}");
+        }
+        assert!(
+            state.join("marker").exists(),
+            "state/ must survive global pruning"
+        );
+        assert!(notes.exists(), "unrelated directories must survive pruning");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_auto_prune_only_deletes_valid_slot_directories() {
+        let (root, slots) = setup_prune_cache("carpe_auto_prune_state_test");
+        let state = root.join("state");
+        let notes = root.join("notes");
+
+        let mut collected = collect_slots(&root, None, None);
+        assert_eq!(collected.len(), 2);
+
+        // Zero budget forces auto-prune to remove every free slot it is offered.
+        run_auto_prune(&mut collected, 0.0, false);
+
+        for slot in &slots {
+            assert!(!slot.exists(), "valid slot should be auto-pruned: {slot:?}");
+        }
+        assert!(
+            state.join("marker").exists(),
+            "state/ must survive auto-pruning"
+        );
+        assert!(
+            notes.exists(),
+            "unrelated directories must survive auto-pruning"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

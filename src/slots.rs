@@ -185,15 +185,8 @@ pub fn collect_slots(
 
         let name = path.file_name().unwrap_or_default().to_string_lossy();
 
-        if let Some(pool) = filter_pool {
-            let prefix = format!("{pool}-");
-            if !name.starts_with(&prefix) {
-                continue;
-            }
-            let rest = &name[prefix.len()..];
-            if rest.parse::<usize>().is_err() {
-                continue;
-            }
+        if !matches_pool_filter(&name, filter_pool) {
+            continue;
         }
 
         let lock_path = path.join(".carpe-lock");
@@ -226,15 +219,34 @@ pub fn collect_slots(
     candidates
 }
 
-/// Shared pool-name / slot-index filter used by both collection paths.
+/// Parse a slot directory name shaped like `{pool}-{index}`. Pool names may
+/// themselves contain hyphens, so the index is read after the LAST `-`, and
+/// the pool component must end in the 8-hex pool hash. Anything else (e.g.
+/// `state/`, `notes/`, `images-1/`) is not a slot.
+fn parse_slot_name(name: &str) -> Option<(&str, usize)> {
+    let (pool, index) = name.rsplit_once('-')?;
+    if pool.is_empty() {
+        return None;
+    }
+    // Real pool names are always `{sanitized-basename}-{8 hex hash}`. Requiring
+    // that shape keeps unrelated numeric-suffixed directories out of global
+    // prune candidates.
+    let (base, hash) = pool.rsplit_once('-')?;
+    if base.is_empty() || hash.len() != 8 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((pool, index.parse::<usize>().ok()?))
+}
+
+/// Shared name / pool filter used by both collection paths. An unfiltered scan
+/// still requires a valid slot name; with a filter, the parsed pool must match.
 fn matches_pool_filter(name: &str, filter_pool: Option<&str>) -> bool {
-    let Some(pool) = filter_pool else {
-        return true;
+    let Some((pool, _)) = parse_slot_name(name) else {
+        return false;
     };
-    let prefix = format!("{pool}-");
-    match name.strip_prefix(&prefix) {
-        Some(rest) => rest.parse::<usize>().is_ok(),
-        None => false,
+    match filter_pool {
+        Some(filter) => pool == filter,
+        None => true,
     }
 }
 
@@ -634,10 +646,11 @@ mod tests {
         let root = sys_temp.join(format!("carpe_scan_test_{}", test_rand_nonce()));
         fs::create_dir_all(&root).unwrap();
 
-        let pool_a0 = root.join("pool-a-0");
-        let pool_b0 = root.join("pool-b-0");
+        let pool_a0 = root.join("pool-a1b2c3d4-0");
+        let pool_b0 = root.join("pool-b1b2c3d4-0");
         let state = root.join("state");
-        for dir in [&pool_a0, &pool_b0, &state] {
+        let notes = root.join("notes");
+        for dir in [&pool_a0, &pool_b0, &state, &notes] {
             fs::create_dir_all(dir).unwrap();
         }
         // Pre-create lock files so the scan itself does not add entries.
@@ -648,23 +661,49 @@ mod tests {
         fs::write(pool_a0.join("nested").join("blob"), vec![7u8; 100]).unwrap();
         fs::write(pool_b0.join("blob"), vec![7u8; 200]).unwrap();
         fs::write(state.join("db"), vec![7u8; 400]).unwrap();
+        fs::write(notes.join("todo"), vec![7u8; 50]).unwrap();
         // A loose file directly under the root is not in any directory total.
         fs::write(root.join("loose"), vec![7u8; 800]).unwrap();
 
-        let scan = scan_slots_with_total(&root, Some("pool-a"), Some(0));
+        let scan = scan_slots_with_total(&root, Some("pool-a1b2c3d4"), Some(0));
         let names: Vec<&str> = scan.slots.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["pool-a-0"]);
+        assert_eq!(names, vec!["pool-a1b2c3d4-0"]);
         assert_eq!(scan.slots[0].size_bytes, 100);
         assert!(scan.slots[0].is_preferred);
         assert!(!scan.slots[0].is_busy);
         // The total is produced by the same walk; no extra root traversal is needed.
-        assert_eq!(scan.total_bytes, 100 + 200 + 400);
+        assert_eq!(scan.total_bytes, 100 + 200 + 400 + 50);
 
+        // Unfiltered scans still only offer valid `{pool}-{index}` directories
+        // as prune candidates, while the budget total covers every directory.
         let all = scan_slots_with_total(&root, None, None);
         let all_names: Vec<&str> = all.slots.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(all_names, vec!["pool-a-0", "pool-b-0", "state"]);
-        assert_eq!(all.total_bytes, 100 + 200 + 400);
+        assert_eq!(all_names, vec!["pool-a1b2c3d4-0", "pool-b1b2c3d4-0"]);
+        assert!(!all_names.contains(&"state"));
+        assert!(!all_names.contains(&"notes"));
+        assert_eq!(all.total_bytes, 100 + 200 + 400 + 50);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_slot_name_rejects_non_slot_directories() {
+        assert_eq!(
+            parse_slot_name("repo-a1b2c3d4-0"),
+            Some(("repo-a1b2c3d4", 0))
+        );
+        assert_eq!(
+            parse_slot_name("my-repo-deadbeef-12"),
+            Some(("my-repo-deadbeef", 12))
+        );
+        assert_eq!(parse_slot_name("state"), None);
+        assert_eq!(parse_slot_name("notes"), None);
+        assert_eq!(parse_slot_name("repo-"), None);
+        assert_eq!(parse_slot_name("-0"), None);
+        assert_eq!(parse_slot_name("repo-x"), None);
+        // Numeric suffix alone is not enough: the pool component must end in
+        // the 8-hex pool hash.
+        assert_eq!(parse_slot_name("images-1"), None);
+        assert_eq!(parse_slot_name("backup-01-23"), None);
     }
 }
